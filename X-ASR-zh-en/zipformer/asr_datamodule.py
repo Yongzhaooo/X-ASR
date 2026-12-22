@@ -29,10 +29,12 @@ from lhotse.dataset import (  # noqa F401 for PrecomputedFeatures
     CutMix,
     DynamicBucketingSampler,
     K2SpeechRecognitionDataset,
+    PrecomputedFeatures,
     SimpleCutSampler,
     SpecAugment,
 )
 from lhotse.dataset.input_strategies import (  # noqa F401 For AudioSamples
+    AudioSamples,
     OnTheFlyFeatures,
 )
 from lhotse.utils import fix_random_seed
@@ -202,6 +204,8 @@ class AsrDataModule:
         self,
         cuts_train: CutSet,
         sampler_state_dict: Optional[Dict[str, Any]] = None,
+        world_size: Optional[int] = None,
+        rank: Optional[int] = None,
     ) -> DataLoader:
         """
         Args:
@@ -209,6 +213,10 @@ class AsrDataModule:
             CutSet for training.
           sampler_state_dict:
             The state dict for the training sampler.
+          world_size:
+            Number of DDP processes. None lets lhotse infer it.
+          rank:
+            Rank of the current process. None lets lhotse infer it.
         """
         transforms = []
         if self.args.enable_musan:
@@ -297,6 +305,8 @@ class AsrDataModule:
                 buffer_size=self.args.num_buckets * 2000,
                 shuffle_buffer_size=self.args.num_buckets * 5000,
                 drop_last=self.args.drop_last,
+                world_size=world_size,
+                rank=rank,
             )
         else:
             logging.info("Using SimpleCutSampler.")
@@ -304,6 +314,8 @@ class AsrDataModule:
                 cuts_train,
                 max_duration=self.args.max_duration,
                 shuffle=self.args.shuffle,
+                world_size=world_size,
+                rank=rank,
             )
         logging.info("About to create train dataloader")
 

@@ -102,6 +102,87 @@ python3 ./zipformer/finetune.py \
   --base-lr 0.0045
 ```
 
+This command starts from the base checkpoint and switches to a new BPE model, so `--init-modules encoder_embed,encoder` loads only the encoder and leaves the decoder, joiner and projection layers randomly initialized. The data loader used for the released model (`multi_dataset_pc.py`) is not part of this repository; pass `--train-cuts` and `--valid-cuts` as shown below to use your own data.
+
+### Fine-tuning on Your Own Data
+
+To adapt the released punctuation model to a new domain with the **same vocabulary**, start from `fintuned_with_punctuation.pt`, keep its own BPE model, and do not pass `--init-modules`, so that every module is loaded from the checkpoint.
+
+1. Install PyTorch, torchaudio and a matching k2 build as described in the [icefall installation guide](https://icefall.readthedocs.io/en/latest/installation/index.html), then the other packages used by this script and icefall itself:
+
+```bash
+pip install lhotse sentencepiece kaldialign pypinyin tensorboard
+git clone https://github.com/k2-fsa/icefall.git /path/to/icefall
+export PYTHONPATH=/path/to/icefall:$PYTHONPATH
+```
+
+2. Download the checkpoint and create a data directory (run this and the following commands in `X-ASR-zh-en/`):
+
+```bash
+git lfs pull --include "X-ASR-zh-en/zipformer/checkpoint/fintuned_with_punctuation.pt"
+mkdir -p data
+```
+
+3. Describe your 16 kHz mono recordings as Lhotse cuts. Each cut needs one supervision with its transcript, written with the punctuation and casing you want the model to output:
+
+```python
+from lhotse import CutSet, Recording, SupervisionSegment
+
+def make_cuts(pairs, output):
+    cuts = []
+    for wav, text in pairs:
+        recording = Recording.from_file(wav)
+        cut = recording.to_cut()
+        cut.supervisions = [
+            SupervisionSegment(
+                id=cut.id,
+                recording_id=recording.id,
+                start=0,
+                duration=cut.duration,
+                text=text,
+            )
+        ]
+        cuts.append(cut)
+    CutSet.from_cuts(cuts).to_file(output)
+
+# pairs: [("a.wav", "transcript of a.wav"), ...]
+make_cuts(train_pairs, "data/cuts_train.jsonl.gz")
+make_cuts(valid_pairs, "data/cuts_valid.jsonl.gz")
+```
+
+4. Start training:
+
+```bash
+python3 ./zipformer/finetune.py \
+  --world-size 1 \
+  --num-epochs 1 \
+  --use-bf16 1 \
+  --do-finetune 1 \
+  --finetune-ckpt zipformer/checkpoint/fintuned_with_punctuation.pt \
+  --bpe-model zipformer/data/lang_5000_with_punctuation/bpe_punc.model \
+  --train-cuts data/cuts_train.jsonl.gz \
+  --valid-cuts data/cuts_valid.jsonl.gz \
+  --exp-dir exp/finetune \
+  --max-duration 300 \
+  --num-buckets 10 \
+  --enable-musan 0 \
+  --on-the-fly-feats True \
+  --num-encoder-layers 2,2,4,5,4,2 \
+  --feedforward-dim 512,768,1536,2048,1536,768 \
+  --encoder-dim 192,256,512,768,512,256 \
+  --encoder-unmasked-dim 192,192,256,320,256,192 \
+  --causal 1 \
+  --chunk-size "8,24,48,96,-1" \
+  --left-context-frames "96,128,256,-1" \
+  --base-lr 0.0045
+```
+
+- `--max-duration`, `--num-buckets` and `--base-lr` are starting points, not tuned values. Adjust them to your GPU memory and data size.
+- The training set needs at least `--num-buckets` cuts, and the validation set at least 10.
+- Validation cuts are loaded, but the periodic validation loss is currently switched off in `train_one_epoch()`.
+- `--init-modules` only selects which weights are loaded. It does not freeze any module.
+- `--enable-musan 0` turns off noise augmentation. To use it, put `musan_cuts.jsonl.gz` in `--manifest-dir`.
+
 ## Decoding
 
 ### Offline Decoding

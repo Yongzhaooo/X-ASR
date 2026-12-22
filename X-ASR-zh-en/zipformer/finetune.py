@@ -65,6 +65,7 @@ It supports training with:
 
 import argparse
 import copy
+import importlib.util
 import logging
 import warnings
 from pathlib import Path
@@ -81,15 +82,14 @@ import torch
 import torch.multiprocessing as mp
 import torch.nn as nn
 from asr_datamodule import AsrDataModule
-from attention_decoder import AttentionDecoderModel
 from decoder import Decoder
 from joiner import Joiner
+from lhotse import CutSet, load_manifest_lazy
 from lhotse.cut import Cut
 from lhotse.dataset import SpecAugment
 from lhotse.dataset.sampling.base import CutSampler
 from lhotse.utils import fix_random_seed
 from model import AsrModel
-from multi_dataset_pc import MultiDataset
 from optim import Eden, ScaledAdam
 from scaling import ScheduledFloat
 from subsampling import Conv2dSubsampling
@@ -139,7 +139,6 @@ LRSchedulerType = Union[torch.optim.lr_scheduler._LRScheduler, optim.LRScheduler
 # import wandb
 import os
 from icefall.lexicon import Lexicon
-from gigaspeech_scoring import asr_text_post_processing
 # 1. 设置离线并初始化
 os.environ["WANDB_MODE"] = "offline"
 
@@ -192,6 +191,22 @@ VOCAB_REMAP_KEYS = {
 
 
 def add_finetune_arguments(parser: argparse.ArgumentParser):
+    parser.add_argument(
+        "--train-cuts",
+        type=Path,
+        default=None,
+        help="Lhotse cuts manifest (.jsonl or .jsonl.gz) for training. "
+        "Must be used together with --valid-cuts. If neither is given, the "
+        "data comes from MultiDataset in your own multi_dataset_pc.py.",
+    )
+
+    parser.add_argument(
+        "--valid-cuts",
+        type=Path,
+        default=None,
+        help="Lhotse cuts manifest (.jsonl or .jsonl.gz) for validation.",
+    )
+
     parser.add_argument(
         "--do-finetune",
         type=str2bool,
@@ -982,6 +997,9 @@ def get_joiner_model(params: AttributeDict) -> nn.Module:
 
 
 def get_attention_decoder_model(params: AttributeDict) -> nn.Module:
+    # Only needed with --use-attention-decoder True
+    from attention_decoder import AttentionDecoderModel
+
     decoder = AttentionDecoderModel(
         vocab_size=params.vocab_size,
         decoder_dim=params.attention_decoder_dim,
@@ -1640,6 +1658,9 @@ def train_one_epoch(
 def post_processing(
     results: List[Tuple[str, List[str], List[str]]],
 ) -> List[Tuple[str, List[str], List[str]]]:
+    # Only needed for scoring, not for training
+    from gigaspeech_scoring import asr_text_post_processing
+
     new_results = []
     for key, ref, hyp in results:
         new_ref = asr_text_post_processing(" ".join(ref)).split()
@@ -1935,6 +1956,38 @@ def save_results(
 
 
 
+def check_cuts_arguments(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    """Report missing data before any process or model is created."""
+    if (args.train_cuts is None) != (args.valid_cuts is None):
+        parser.error("--train-cuts and --valid-cuts must be given together")
+
+    if args.train_cuts is None:
+        if importlib.util.find_spec("multi_dataset_pc") is None:
+            parser.error(
+                "--train-cuts and --valid-cuts are required because there is "
+                "no multi_dataset_pc.py to provide MultiDataset"
+            )
+        return
+
+    for path in (args.train_cuts, args.valid_cuts):
+        if not path.is_file():
+            parser.error(f"Cuts manifest not found: {path}")
+
+
+def get_train_and_valid_cuts(args: argparse.Namespace) -> Tuple[CutSet, CutSet]:
+    if args.train_cuts is not None:
+        logging.info(f"Training cuts: {args.train_cuts}")
+        logging.info(f"Validation cuts: {args.valid_cuts}")
+        return load_manifest_lazy(args.train_cuts), load_manifest_lazy(args.valid_cuts)
+
+    from multi_dataset_pc import MultiDataset
+
+    multi_dataset = MultiDataset(args)
+    return multi_dataset.train_cuts(), multi_dataset.dev_cuts()
+
+
 def run(rank, world_size, args):
     """
     Args:
@@ -2097,9 +2150,7 @@ def run(rank, world_size, args):
         register_inf_check_hooks(model)
 
     data_module = AsrDataModule(args)
-    multi_dataset = MultiDataset(args)
-
-    train_cuts = multi_dataset.train_cuts()
+    train_cuts, valid_cuts = get_train_and_valid_cuts(args)
 
     def remove_short_and_long_utt(c: Cut):
         # Keep only utterances with duration between 1 second and 12 seconds
@@ -2196,7 +2247,6 @@ def run(rank, world_size, args):
     #     data_module.test_dataloaders(test_sets_cuts[cuts_name].filter(remove_short_utt))
     #     for cuts_name in test_sets
     # ]
-    valid_cuts = multi_dataset.dev_cuts()
     valid_dl = data_module.valid_dataloaders(valid_cuts)
 
 
@@ -2345,6 +2395,7 @@ def main():
     parser = get_parser()
     AsrDataModule.add_arguments(parser)
     args = parser.parse_args()
+    check_cuts_arguments(parser, args)
     args.exp_dir = Path(args.exp_dir)
 
     world_size = args.world_size
